@@ -1,0 +1,13 @@
+<resources>
+    <color name="brand_blue">#0B3D91</color>
+    <color name="brand_red">#C62828</color>
+    <color name="overlay_dark">#99000000</color>
+    <color name="colorAppBackground">#F7F8FA</color>
+    <color name="colorSurface">#FFFFFF</color>
+    <color name="colorSurfaceVariant">#EEF1F4</color>
+    <color name="colorSelectedSurface">#E5EEFD</color>
+    <color name="colorTextPrimary">#111111</color>
+    <color name="colorTextSecondary">#666666</color>
+    <color name="colorDivider">#DDDDDD</color>
+    <color name="colorAccentBlue">#0B63CE</color>
+</resources>

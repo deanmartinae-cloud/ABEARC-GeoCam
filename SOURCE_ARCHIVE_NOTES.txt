@@ -1,0 +1,17 @@
+﻿DavaoCityGeoCamera full local source archive - SENSITIVE
+
+Included:
+- Android source code and resources
+- Gradle wrapper/build files
+- app/src assets, including offline zoning/admin boundary assets
+- tools scripts
+- project docs/changelog/performance notes
+- local/signing files present in the project, including keystore.properties, *.jks, and local.properties
+
+Excluded intentionally:
+- Generated build outputs
+- .gradle and IDE metadata
+- release output folders
+
+Warning:
+This archive may contain signing credentials and machine-specific local paths. Keep it private.

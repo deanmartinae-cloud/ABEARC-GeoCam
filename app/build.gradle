@@ -1,0 +1,119 @@
+plugins { id 'com.android.application' }
+
+import java.util.Properties
+
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
+def releaseStoreFile = keystoreProperties.getProperty('storeFile')
+        ?: providers.gradleProperty('android.injected.signing.store.file').orNull
+        ?: System.getenv('GEOCAMERA_KEYSTORE')
+        ?: 'abed-geocamera-release-key.jks'
+def releaseStorePassword = keystoreProperties.getProperty('storePassword')
+        ?: providers.gradleProperty('android.injected.signing.store.password').orNull
+        ?: System.getenv('GEOCAMERA_STORE_PASSWORD')
+def releaseKeyAlias = keystoreProperties.getProperty('keyAlias')
+        ?: providers.gradleProperty('android.injected.signing.key.alias').orNull
+        ?: System.getenv('GEOCAMERA_KEY_ALIAS')
+        ?: 'abed-geocamera'
+def releaseKeyPassword = keystoreProperties.getProperty('keyPassword')
+        ?: providers.gradleProperty('android.injected.signing.key.password').orNull
+        ?: System.getenv('GEOCAMERA_KEY_PASSWORD')
+def releaseSigningConfigured = releaseStorePassword && releaseKeyPassword
+
+android {
+    namespace = 'ph.gov.davaocity.geocamera'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'ph.gov.davaocity.geocamera'
+        minSdk = 23
+        targetSdk = 35
+        versionCode = 212
+        versionName = '1.0.190'
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    androidResources {
+        // The zoning database is already a binary SQLite file. Keeping it
+        // uncompressed avoids a slow 85 MB inflate before the first lookup.
+        noCompress += ['db']
+    }
+
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            release {
+                storeFile = rootProject.file(releaseStoreFile)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = true
+            }
+        }
+    }
+
+    buildTypes {
+        debug { applicationIdSuffix = '.debug' }
+        release {
+            minifyEnabled = false
+            debuggable = false
+            if (releaseSigningConfigured) {
+                signingConfig = signingConfigs.release
+            }
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    def requestedReleaseBuild = graph.allTasks.any {
+        it.path == ':app:assembleRelease'
+                || it.path == ':app:packageRelease'
+                || it.path == ':app:bundleRelease'
+    }
+    if (requestedReleaseBuild && !releaseSigningConfigured) {
+        throw new GradleException(
+                'Release signing credentials are missing. Copy keystore.properties.example '
+                        + 'to keystore.properties and enter the existing keystore passwords, '
+                        + 'or set GEOCAMERA_STORE_PASSWORD and GEOCAMERA_KEY_PASSWORD.'
+        )
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.activity:activity:1.10.0'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.0'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    implementation 'androidx.viewpager2:viewpager2:1.1.0'
+    implementation 'androidx.camera:camera-core:1.4.1'
+    implementation 'androidx.camera:camera-camera2:1.4.1'
+    implementation 'androidx.camera:camera-lifecycle:1.4.1'
+    implementation 'androidx.camera:camera-view:1.4.1'
+    implementation 'androidx.exifinterface:exifinterface:1.3.7'
+    implementation 'androidx.documentfile:documentfile:1.0.1'
+    implementation 'androidx.print:print:1.0.0'
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+    implementation 'com.google.android.gms:play-services-location:21.3.0'
+    implementation 'com.google.zxing:core:3.5.3'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+// Compatibility no-op task for Android Studio/Gradle model sync.
+// This Java-only project does not use Kotlin, but some Android Studio versions
+// may still request :app:prepareKotlinBuildScriptModel during sync.
+tasks.register('prepareKotlinBuildScriptModel') {
+    group = 'build setup'
+    description = 'No-op compatibility task for Android Studio sync in Java-only project.'
+}
