@@ -7,6 +7,8 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.LruCache;
 
 import org.json.JSONArray;
@@ -20,8 +22,14 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 final class OnlineMapTileLayer {
@@ -36,6 +44,10 @@ final class OnlineMapTileLayer {
     private static final int CONNECT_TIMEOUT_MS = 8_000;
     private static final int READ_TIMEOUT_MS = 12_000;
     private static final int DISK_CACHE_LIMIT_FILES = 900;
+    private static final int MEMORY_CACHE_SIZE = 256;
+    private static final int PREFETCH_ZOOM_OFFSET = 1;
+    private static final int MAX_PENDING_DOWNLOADS = 6;
+    private static final long STALE_TILE_AGE_MS = 30_000L;
     private static final String GOOGLE_SESSION_URL =
             "https://tile.googleapis.com/v1/createSession?key=%s";
     private static final String GOOGLE_TILE_URL =
@@ -44,6 +56,7 @@ final class OnlineMapTileLayer {
             "https://tile.openstreetmap.org/%d/%d/%d.png";
 
     private final Context context;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix tileMatrix = new Matrix();
     private final float[] sourceTriangle = {
@@ -53,11 +66,15 @@ final class OnlineMapTileLayer {
     };
     private final float[] destinationTriangle = new float[6];
     private final LruCache<String, Bitmap> memoryCache =
-            new LruCache<String, Bitmap>(96) {
+            new LruCache<String, Bitmap>(MEMORY_CACHE_SIZE) {
                 @Override protected int sizeOf(String key, Bitmap value) {
                     return 1;
                 }
             };
+    private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(4);
+    private final PriorityBlockingQueue<TileDownloadTask> downloadQueue =
+            new PriorityBlockingQueue<>(128, Comparator.comparingInt(t -> t.priority));
+    private final AtomicBoolean downloadProcessorRunning = new AtomicBoolean(false);
     private String googleSessionKey = "";
     private String googleSessionBase = "";
     private String googleSessionToken = "";
@@ -65,12 +82,14 @@ final class OnlineMapTileLayer {
 
     OnlineMapTileLayer(Context context) {
         this.context = context.getApplicationContext();
+        ensureDownloadProcessorRunning();
     }
 
     void draw(Canvas canvas, String baseLayer, double centerX, double centerY,
               double metresPerPixel, double minX, double minY, double maxX, double maxY,
               BooleanSupplier cancelled) {
         if (!isOnlineBase(baseLayer)) return;
+        preloadVisibleTiles(baseLayer, centerX, centerY, metresPerPixel, minX, minY, maxX, maxY);
         double[] centerLatLon = AdminBoundaryLookup.prs92ToWgs84(centerX, centerY);
         int zoom = zoomForMetresPerPixel(metresPerPixel, centerLatLon[0]);
         int minTileX = longitudeToTileX(projectedBoundsLongitude(minX, minY, minX, maxY), zoom);
@@ -125,6 +144,10 @@ final class OnlineMapTileLayer {
         memoryCache.evictAll();
         googleSessionToken = "";
         googleSessionBase = "";
+        downloadQueue.clear();
+        try {
+            downloadExecutor.shutdownNow();
+        } catch (Exception ignored) {}
     }
 
     private Bitmap tile(String baseLayer, int zoom, int tileX, int tileY) {
@@ -340,5 +363,130 @@ final class OnlineMapTileLayer {
 
     private static int clampInt(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
+    }
+
+    private static final class TileDownloadTask {
+        final String baseLayer;
+        final int zoom;
+        final int tileX;
+        final int tileY;
+        final File destination;
+        final int priority;
+        final long requestedAt;
+
+        TileDownloadTask(String baseLayer, int zoom, int tileX, int tileY, File destination, int priority) {
+            this.baseLayer = baseLayer;
+            this.zoom = zoom;
+            this.tileX = tileX;
+            this.tileY = tileY;
+            this.destination = destination;
+            this.priority = priority;
+            this.requestedAt = System.currentTimeMillis();
+        }
+
+        String cacheKey() {
+            return baseLayer + "/" + zoom + "/" + tileX + "/" + tileY;
+        }
+    }
+
+    void preloadVisibleTiles(String baseLayer, double centerX, double centerY,
+                             double metresPerPixel, double minX, double minY, double maxX, double maxY) {
+        if (!isOnlineBase(baseLayer)) return;
+        ensureDownloadProcessorRunning();
+        double[] centerLatLon = AdminBoundaryLookup.prs92ToWgs84(centerX, centerY);
+        int zoom = zoomForMetresPerPixel(metresPerPixel, centerLatLon[0]);
+        int prefetchZoom = Math.max(5, zoom - PREFETCH_ZOOM_OFFSET);
+        int minTileX = longitudeToTileX(projectedBoundsLongitude(minX, minY, minX, maxY), prefetchZoom);
+        int maxTileX = longitudeToTileX(projectedBoundsLongitude(maxX, minY, maxX, maxY), prefetchZoom);
+        int minTileY = latitudeToTileY(projectedBoundsLatitude(minX, maxY, maxX, maxY), prefetchZoom);
+        int maxTileY = latitudeToTileY(projectedBoundsLatitude(minX, minY, maxX, minY), prefetchZoom);
+        int maxIndex = (1 << prefetchZoom) - 1;
+        minTileX = clampInt(minTileX, 0, maxIndex);
+        maxTileX = clampInt(maxTileX, 0, maxIndex);
+        minTileY = clampInt(minTileY, 0, maxIndex);
+        maxTileY = clampInt(maxTileY, 0, maxIndex);
+        double centerLat = centerLatLon[0];
+        double centerLon = centerLatLon[1];
+        List<TileDownloadTask> tasks = new ArrayList<>();
+        for (int tileY = minTileY; tileY <= maxTileY; tileY++) {
+            for (int tileX = minTileX; tileX <= maxTileX; tileX++) {
+                String key = baseLayer + "/" + prefetchZoom + "/" + tileX + "/" + tileY;
+                if (memoryCache.get(key) != null) continue;
+                File file = tileFile(baseLayer, prefetchZoom, tileX, tileY);
+                if (file.isFile()) continue;
+                double tileLon = tileLongitude(tileX, prefetchZoom);
+                double tileLat = tileLatitude(tileY, prefetchZoom);
+                double distSq = (tileLat - centerLat) * (tileLat - centerLat)
+                        + (tileLon - centerLon) * (tileLon - centerLon);
+                int priority = (int) Math.round(distSq * 1000);
+                tasks.add(new TileDownloadTask(baseLayer, prefetchZoom, tileX, tileY, file, priority));
+            }
+        }
+        tasks.sort(Comparator.comparingInt(t -> t.priority));
+        int maxQueued = MAX_PENDING_DOWNLOADS * 3;
+        for (int i = 0; i < Math.min(tasks.size(), maxQueued); i++) {
+            TileDownloadTask task = tasks.get(i);
+            if (!downloadQueue.contains(task)) {
+                downloadQueue.offer(task);
+            }
+        }
+    }
+
+    private void ensureDownloadProcessorRunning() {
+        if (downloadProcessorRunning.compareAndSet(false, true)) {
+            downloadExecutor.submit(this::processDownloadQueue);
+        }
+    }
+
+    private void processDownloadQueue() {
+        try {
+            while (!Thread.currentThread().isInterrupted()) {
+                TileDownloadTask task = downloadQueue.take();
+                if (task == null) continue;
+                String key = task.cacheKey();
+                if (memoryCache.get(key) != null) continue;
+                if (task.destination.isFile()) continue;
+                try {
+                    downloadTileDirect(task.baseLayer, task.zoom, task.tileX, task.tileY, task.destination);
+                    trimDiskCache(new File(context.getFilesDir(), "online-map-tiles"));
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            downloadProcessorRunning.set(false);
+        }
+    }
+
+    private void downloadTileDirect(String baseLayer, int zoom, int tileX, int tileY, File destination)
+            throws Exception {
+        File parent = destination.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new IllegalStateException("Unable to create online map tile cache.");
+        }
+        String url = tileUrl(baseLayer, zoom, tileX, tileY);
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        connection.setReadTimeout(READ_TIMEOUT_MS);
+        connection.setRequestProperty("User-Agent", "ABEDGEOCAM/1.0 online-map-layer");
+        try {
+            int status = connection.getResponseCode();
+            if (status < 200 || status >= 300) throw new IllegalStateException("HTTP " + status);
+            File temp = new File(destination.getAbsolutePath() + ".tmp");
+            try (BufferedInputStream input = new BufferedInputStream(connection.getInputStream());
+                 BufferedOutputStream output =
+                         new BufferedOutputStream(new FileOutputStream(temp))) {
+                byte[] buffer = new byte[16 * 1024];
+                int read;
+                while ((read = input.read(buffer)) != -1) output.write(buffer, 0, read);
+            }
+            if (!temp.renameTo(destination)) {
+                temp.delete();
+                throw new IllegalStateException("Unable to save online map tile.");
+            }
+        } finally {
+            connection.disconnect();
+        }
     }
 }
